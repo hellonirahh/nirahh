@@ -352,6 +352,9 @@
     // the backend never entered.
     function stageText(stage) {
       if (stage === 'queued' || stage === 'creating' || stage === 'checking') return 'Creating your preview\u2026';
+      // The model service declined for capacity and the worker is resending
+      // the same request within the job's deadline. Still the model step.
+      if (stage === 'retrying') return "The preview service is busy right now, so we're trying again automatically. This can take a minute or two.";
       return null;
     }
     function displayStage(stage) {

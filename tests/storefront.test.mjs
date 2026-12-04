@@ -1011,6 +1011,52 @@ test('storefront browser regressions', async (t) => {
     assert.doesNotMatch(JSON.stringify(stored), /base64|data:image/);
   });
 
+  await t.test('a capacity retry tells the shopper the service is busy and still trying', async () => {
+    const page = await newPage();
+    await page.addInitScript(() => { sessionStorage.setItem('nirahh_tryon_session_token', 'r'.repeat(43)); });
+    await gotoFixture(page, `${tryonDialogFixture(true)}
+      <button data-tryon-open data-tryon-product-gid="gid://shopify/Product/1"
+              data-tryon-variant-gid="gid://shopify/ProductVariant/1" data-tryon-title="Rani saree">Try on</button>`);
+    let statusCalls = 0;
+    await mockProxy(page, {
+      'session/resume': () => ({ data: { session_id: 's1', idle_expires_at: '2026-11-01T01:00:00Z', expires_at: '2026-11-01T03:00:00Z', limits: baseLimits, consent_version: 'v1', feature_enabled: true, photos: [{ photo_id: 'p1', width: 10, height: 10, expires_at: '2026-11-01T03:00:00Z' }], jobs: [] } }),
+      'products/eligibility': () => ({ data: { items: [{ product_gid: 'gid://shopify/Product/1', variant_gid: 'gid://shopify/ProductVariant/1', eligible: true, reason: 'approved' }] } }),
+      'session/activity': () => ({ data: {} }),
+      'jobs': () => ({ data: { job_id: 'j1', status: 'queued', deadline_at: '2026-11-01T01:03:00Z', poll_after_ms: 1000, limits: baseLimits } }),
+      'jobs/status': () => {
+        statusCalls++;
+        const job = { job_id: 'j1', product_gid: 'gid://shopify/Product/1', variant_gid: 'gid://shopify/ProductVariant/1', deadline_at: '2026-11-01T01:03:00Z', retry_allowed: false, limits: baseLimits };
+        if (statusCalls === 1) return { data: { ...job, status: 'processing', stage: 'retrying', poll_after_ms: 1000 } };
+        return {
+          data: {
+            ...job, status: 'ready', stage: 'complete',
+            original: { url: 'http://nirahh.test/original.jpg', url_expires_at: '2026-11-01T01:01:00Z', width: 10, height: 10, content_type: 'image/jpeg' },
+            result: { result_url: 'http://nirahh.test/result.jpg', url_expires_at: '2026-11-01T01:01:00Z', width: 10, height: 10, content_type: 'image/jpeg', label: 'AI styling preview' }
+          }
+        };
+      }
+    });
+    await page.addScriptTag({ path: path.join(root, 'shopify-theme/assets/dialog.js') });
+    await page.addScriptTag({ path: path.join(root, 'shopify-theme/assets/tryon-api.js') });
+    await page.addScriptTag({ path: path.join(root, 'shopify-theme/assets/tryon.js') });
+
+    await page.locator('[data-tryon-open]').click();
+    await page.waitForFunction(() => !document.getElementById('tryonReuse').hidden, null, { timeout: 5000 });
+    await page.locator('#tryonGenerate').click();
+    await page.waitForFunction(() => document.getElementById('tryonCreateStage').textContent.startsWith('The preview service is busy'), null, { timeout: 5000 });
+    assert.equal(await page.locator('#tryonCreateStage').textContent(),
+      "The preview service is busy right now, so we're trying again automatically. This can take a minute or two.");
+    // It is still the model step, not an error: the job keeps running.
+    assert.equal(await page.locator('#tryonSteps [data-stage="creating"]').getAttribute('data-state'), 'active');
+    assert.equal(await page.locator('#tryonNotice').isVisible(), false);
+
+    // The next poll delivers the preview, which replaces the busy message.
+    await page.waitForFunction(() => !document.getElementById('tryonReady').hidden, null, { timeout: 5000 });
+    assert.equal(await page.locator('#tryonCreate').isHidden(), true);
+    assert.equal(await page.locator('#tryonResultImg').getAttribute('src'), 'http://nirahh.test/result.jpg');
+    assert.equal(statusCalls, 2);
+  });
+
   await t.test('double-clicking Generate creates exactly one job', async () => {
     const page = await newPage();
     await page.addInitScript(() => { sessionStorage.setItem('nirahh_tryon_session_token', 'a'.repeat(43)); });
