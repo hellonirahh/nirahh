@@ -83,7 +83,8 @@
             "previewThemeId": {{ tryon_preview_theme_id | json }},
             "locale": {{ request.locale.iso_code | default: 'en' | json }},
             "cartRoot": {{ routes.root_url | json }},
-            "cartUrl": {{ routes.cart_url | json }}
+            "cartUrl": {{ routes.cart_url | json }},
+            "heicDecoderUrl": {{ 'libheif-1.23.5.js' | asset_url | json }}
           }
         </script>
 
@@ -127,9 +128,9 @@
               <label class="tryon-file-label tryon-drop" for="tryonFile">
                 <span class="tryon-drop-icon" aria-hidden="true"></span>
                 <span class="tryon-drop-title">Upload a full-length photo</span>
-                <span class="tryon-drop-sub">JPEG, PNG, WebP or a phone HEIC photo</span>
+                <span class="tryon-drop-sub">Any phone photo: JPEG, HEIC, PNG, WebP or AVIF</span>
               </label>
-              <input class="tryon-file-input" type="file" id="tryonFile" accept="image/jpeg,image/png,image/webp,image/heic,image/heif,.jpg,.jpeg,.png,.webp,.heic,.heif">
+              <input class="tryon-file-input" type="file" id="tryonFile" accept="image/jpeg,image/png,image/webp,image/heic,image/heif,image/avif,.jpg,.jpeg,.png,.webp,.heic,.heif,.avif">
               <img class="tryon-preview tryon-hero-img" id="tryonPreview" alt="Your photo preview" width="768" height="1024" hidden>
               <div class="tryon-chips">
                 <button type="button" class="tryon-chip" id="tryonChangePhoto" hidden>Change photo</button>

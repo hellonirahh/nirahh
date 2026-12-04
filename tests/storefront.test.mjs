@@ -7,6 +7,8 @@ import { chromium } from 'playwright';
 const root = path.resolve(import.meta.dirname, '..');
 const sampleJPEG = fs.readFileSync(path.join(root, 'assets/images/logo.jpg'));
 const chrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const heicDecoderUrl = 'http://nirahh.test/shopify-theme/assets/libheif-1.23.5.js';
+const fixture = name => fs.readFileSync(path.join(root, 'tests/fixtures', name));
 
 test('storefront browser regressions', async (t) => {
   const executablePath = process.env.CHROME_PATH || (fs.existsSync(chrome) ? chrome : undefined);
@@ -120,7 +122,7 @@ test('storefront browser regressions', async (t) => {
   // pattern already used below for the variant-sync test, since there is no
   // Shopify Liquid renderer available in CI.
   function tryonDialogFixture(signedIn, previewThemeId) {
-    const config = JSON.stringify({ proxyPath: '/apps/nirahh-tryon', signedIn, loginUrl: '/account/login', previewThemeId: previewThemeId || '', locale: 'en', cartRoot: '/', cartUrl: '/cart' });
+    const config = JSON.stringify({ proxyPath: '/apps/nirahh-tryon', signedIn, loginUrl: '/account/login', previewThemeId: previewThemeId || '', locale: 'en', cartRoot: '/', cartUrl: '/cart', heicDecoderUrl });
     // Ready is plain HTML in the Liquid snippet, so exercise the actual
     // controls, focus order and allowance confirmation in the browser.
     const snippet = fs.readFileSync(path.join(root, 'shopify-theme/snippets/tryon-dialog.liquid'), 'utf8');
@@ -652,6 +654,123 @@ test('storefront browser regressions', async (t) => {
     });
     assert.deepEqual(result.slice(0, 2), [150, 900]);
     assert.ok(result[2] > 220 && result[3] > 220);
+  });
+
+  // Chrome, like Edge and Firefox, cannot open HEIC itself. The fixtures were
+  // made with macOS sips: a 600x400 photo, red on the left, blue on the right
+  // and a green band along the top. split-rotated.heic stores those pixels
+  // with an irot box that turns them 90 degrees clockwise for display.
+  await t.test('HEIC and AVIF photos convert to upright JPEGs in a browser without native HEIC', async () => {
+    const page = await newPage();
+    await gotoFixture(page, '<main></main>');
+    const result = await page.evaluate(async ({ files, decoderUrl }) => {
+      const asFile = (b64, name, type) => new File([Uint8Array.from(atob(b64), c => c.charCodeAt(0))], name, { type });
+      const prepare = window.NirahhTryOnPhoto.prepare;
+      const opts = { heicDecoderUrl: decoderUrl };
+      async function inspect(file) {
+        const bitmap = await createImageBitmap(file);
+        const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(bitmap, 0, 0);
+        const at = (x, y) => Array.from(ctx.getImageData(Math.floor(x * bitmap.width), Math.floor(y * bitmap.height), 1, 1).data.slice(0, 3));
+        const out = { type: file.type, w: bitmap.width, h: bitmap.height,
+          upperLeft: at(0.25, 0.25), lowerRight: at(0.75, 0.75), top: at(0.5, 0.02), right: at(0.98, 0.5) };
+        bitmap.close();
+        return out;
+      }
+      // A DOMException's numeric code (20 for AbortError) is not one of ours.
+      const errorOf = promise => promise.then(() => null, err => typeof err.code === 'string' ? err.code : err.name);
+      const ftyp = (brand, compatible) => new Uint8Array([0, 0, 0, 20, ...new TextEncoder().encode('ftyp' + brand), 0, 0, 0, 0, ...new TextEncoder().encode(compatible)]);
+      const nativeHeic = await createImageBitmap(asFile(files.split, 'x.heic', 'image/heic')).then(() => true, () => false);
+      const plain = await inspect(await prepare(asFile(files.split, 'IMG_0001.HEIC', 'image/heic'), {}, undefined, opts));
+      const rotated = await inspect(await prepare(asFile(files.rotated, 'IMG_0002.heic', ''), {}, undefined, opts));
+      const scaled = await inspect(await prepare(asFile(files.large, 'IMG_0003.heic', 'image/heic'), { max_image_pixels: 1000000 }, undefined, opts));
+      const avif = await inspect(await prepare(asFile(files.avif, 'photo.avif', 'image/avif'), {}, undefined, opts));
+      const corrupt = await errorOf(prepare(new File([ftyp('heic', 'mif1'), new Uint8Array(64)], 'bad.heic', { type: 'image/heic' }), {}, undefined, opts));
+      const unreachable = await errorOf(prepare(asFile(files.split, 'IMG_0004.heic', 'image/heic'), {}, undefined, { heicDecoderUrl: 'http://nirahh.test/missing-decoder.js' }));
+      const sequence = await errorOf(prepare(new File([ftyp('avis', 'avif')], 'animated.avif', { type: 'image/avif' }), {}, undefined, opts));
+      // Cancel as soon as the decoder worker exists; it must be stopped.
+      const RealWorker = window.Worker, terminate = Worker.prototype.terminate, controller = new AbortController();
+      let terminated = 0;
+      Worker.prototype.terminate = function () { terminated++; return terminate.call(this); };
+      window.Worker = function (url) { const worker = new RealWorker(url); queueMicrotask(() => controller.abort()); return worker; };
+      const aborted = await errorOf(prepare(asFile(files.large, 'IMG_0005.heic', 'image/heic'), {}, controller.signal, opts));
+      window.Worker = RealWorker;
+      Worker.prototype.terminate = terminate;
+      return { nativeHeic, plain, rotated, scaled, avif, corrupt, unreachable, sequence, aborted, terminated };
+    }, { decoderUrl: heicDecoderUrl, files: Object.fromEntries([['split', 'split.heic'], ['rotated', 'split-rotated.heic'], ['large', 'large.heic'], ['avif', 'split.avif']].map(([k, f]) => [k, fixture(f).toString('base64')])) });
+
+    const red = c => c[0] > 200 && c[1] < 70 && c[2] < 70;
+    const blue = c => c[2] > 200 && c[0] < 70;
+    const green = c => c[1] > 170 && c[0] < 70 && c[2] < 90;
+    assert.equal(result.nativeHeic, false, 'this browser must exercise the decoder');
+    for (const [name, photo] of [['HEIC', result.plain], ['AVIF', result.avif]]) {
+      assert.equal(photo.type, 'image/jpeg', name);
+      assert.deepEqual([photo.w, photo.h], [600, 400], name);
+      assert.ok(red(photo.upperLeft) && blue(photo.lowerRight) && green(photo.top), `${name} colours ${JSON.stringify(photo)}`);
+    }
+    // Upright: red on top, blue below, the green band down the right edge.
+    assert.deepEqual([result.rotated.w, result.rotated.h], [400, 600]);
+    assert.ok(red(result.rotated.upperLeft) && blue(result.rotated.lowerRight) && green(result.rotated.right) && red(result.rotated.top),
+      `rotated colours ${JSON.stringify(result.rotated)}`);
+    assert.ok(result.scaled.w * result.scaled.h <= 1000000 && Math.abs(result.scaled.w / result.scaled.h - 1.5) < 0.01 && red(result.scaled.upperLeft));
+    assert.equal(result.corrupt, 'PHOTO_EXPORT_JPEG');
+    assert.equal(result.unreachable, 'PHOTO_DECODER_UNAVAILABLE');
+    assert.equal(result.sequence, 'PHOTO_STILL_REQUIRED');
+    assert.equal(result.aborted, 'AbortError');
+    assert.ok(result.terminated >= 1, 'an abandoned decode must stop its worker');
+  });
+
+  await t.test('a HEIC photo previews and uploads as a JPEG, decoded once, where the browser cannot open HEIC', async () => {
+    const page = await newPage();
+    await page.addInitScript(() => { sessionStorage.setItem('nirahh_tryon_session_token', 'h'.repeat(43)); });
+    await gotoFixture(page, `${tryonDialogFixture(true)}
+      <button data-tryon-open data-tryon-product-gid="gid://shopify/Product/1"
+              data-tryon-variant-gid="gid://shopify/ProductVariant/1" data-tryon-title="Rani saree">Try on</button>`);
+    const calls = await mockProxy(page, {
+      'session/resume': () => ({ data: { session_id: 's1', idle_expires_at: '2026-11-01T01:00:00Z', expires_at: '2026-11-01T03:00:00Z', limits: baseLimits, consent_version: 'v1', feature_enabled: true, photos: [], jobs: [] } }),
+      'products/eligibility': () => ({ data: { items: [{ product_gid: 'gid://shopify/Product/1', variant_gid: 'gid://shopify/ProductVariant/1', eligible: true, reason: 'approved' }] } }),
+      'session/activity': () => ({ data: {} }),
+      'uploads/prepare': () => ({ data: { upload_id: 'u9', method: 'POST', upload_url: 'http://nirahh.test/upload-sink', fields: { key: 'k' }, expires_at: '2026-11-01T01:05:00Z', max_bytes: 10485760 } }),
+      'uploads/complete': () => ({ data: { upload_id: 'u9', status: 'ready', photo_id: 'p9', poll_after_ms: 1000 } }),
+      'jobs': () => ({ data: { job_id: 'j9', status: 'queued', deadline_at: '2026-11-01T01:03:00Z', poll_after_ms: 60000, limits: baseLimits } }),
+      'jobs/status': () => ({ data: { job_id: 'j9', status: 'processing', product_gid: 'gid://shopify/Product/1', variant_gid: 'gid://shopify/ProductVariant/1', deadline_at: '2026-11-01T01:03:00Z', stage: 'creating', retry_allowed: false, poll_after_ms: 60000, limits: baseLimits } })
+    });
+    await page.addScriptTag({ path: path.join(root, 'shopify-theme/assets/dialog.js') });
+    await page.addScriptTag({ path: path.join(root, 'shopify-theme/assets/tryon-api.js') });
+    await page.addScriptTag({ path: path.join(root, 'shopify-theme/assets/tryon.js') });
+    await page.evaluate(() => {
+      const RealWorker = window.Worker;
+      window.__workers = 0;
+      window.Worker = function (url) { window.__workers++; return new RealWorker(url); };
+    });
+
+    await page.locator('[data-tryon-open]').click();
+    await page.waitForFunction(() => !document.getElementById('tryonFile').disabled);
+    let uploaded;
+    await page.route('http://nirahh.test/upload-sink', async route => {
+      const request = route.request();
+      const form = await new Response(request.postDataBuffer(), { headers: { 'Content-Type': request.headers()['content-type'] } }).formData();
+      uploaded = Buffer.from(await form.get('file').arrayBuffer());
+      await route.fulfill({ status: 201, body: '' });
+    });
+    await page.locator('#tryonFile').setInputFiles({ name: 'IMG_2001.HEIC', mimeType: 'image/heic', buffer: fixture('split.heic') });
+    await page.waitForFunction(() => {
+      const preview = document.getElementById('tryonPreview');
+      return !preview.hidden && preview.complete && preview.naturalWidth === 600 && preview.naturalHeight === 400;
+    }, null, { timeout: 15000 });
+    assert.equal(await page.locator('#tryonNotice').isVisible(), false);
+    await page.locator('#tryonConsent').check();
+    await Promise.all([
+      page.waitForResponse('**/v1/jobs'),
+      page.locator('#tryonGenerate').click()
+    ]);
+
+    const prepareCall = calls.find(c => c.op === 'uploads/prepare');
+    assert.equal(prepareCall.body.content_type, 'image/jpeg');
+    assert.equal(prepareCall.body.filename, 'try-on-photo.jpg');
+    assert.deepEqual([...uploaded.subarray(0, 3)], [0xff, 0xd8, 0xff]);
+    assert.equal(await page.evaluate(() => window.__workers), 1, 'the photo is decoded once, for the preview');
   });
 
   await t.test('a phone JPEG with generic MIME uploads byte for byte and starts on completed validation', async () => {
