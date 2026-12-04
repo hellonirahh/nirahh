@@ -20,7 +20,8 @@
     PHOTO_UNSUPPORTED: 'Choose a still photo, or export this image as a JPEG and try again.',
     PHOTO_STILL_REQUIRED: 'Choose a single still photo for your try-on.',
     PHOTO_DEVICE_LIMIT: 'This photo is too large for your browser to prepare. Export a smaller JPEG and try again.',
-    PHOTO_EXPORT_JPEG: 'Your browser cannot open this HEIC photo. Export it as a JPEG and select the copy.',
+    PHOTO_EXPORT_JPEG: "We couldn't open this photo. Export it as a JPEG and try again.",
+    PHOTO_DECODER_UNAVAILABLE: "We couldn't load what's needed to open this photo. Check your connection and try again, or choose a JPEG.",
     PHOTO_UNSUITABLE: "We couldn't use that photo. Make sure your face and full body are clearly visible in good light."
   };
 
@@ -130,7 +131,7 @@
   var TryOn = (function () {
     var dialog = null;
     var enabled = false;
-    var config = { proxyPath: '', signedIn: false, loginUrl: '', previewThemeId: '', locale: 'en', cartRoot: '/', cartUrl: '/cart' };
+    var config = { proxyPath: '', signedIn: false, loginUrl: '', previewThemeId: '', locale: 'en', cartRoot: '/', cartUrl: '/cart', heicDecoderUrl: '' };
     var api = null;
     var els = {};
     var session = { token: null, id: null, limits: null, consentVersion: null, featureEnabled: false, jobs: [], photos: [] };
@@ -139,6 +140,8 @@
     var pendingObjectUrl = null;
     var uploadId = null;
     var activeController = null;
+    // Converts a chosen photo the browser cannot preview (HEIC outside Safari).
+    var previewController = null;
     var generating = false;
     var capped = false;
 
@@ -505,6 +508,8 @@
     }
 
     function resetPhotoPanel() {
+      if (previewController) { previewController.abort(); previewController = null; }
+      if (els.preview) els.preview.onerror = null;
       if (pendingObjectUrl) { URL.revokeObjectURL(pendingObjectUrl); pendingObjectUrl = null; }
       pendingFile = null;
       uploadId = null;
@@ -557,18 +562,50 @@
       if (els.generate) els.generate.disabled = capped || !canGenerate();
     }
 
+    function photoOptions() { return { heicDecoderUrl: config.heicDecoderUrl || '' }; }
+
     function onFileChange() {
       var file = els.file.files && els.file.files[0];
       if (!file) return;
+      if (previewController) { previewController.abort(); previewController = null; }
+      hideNotice();
+      showSelectedPhoto(file);
+      // A browser that cannot open HEIC cannot preview it either. Convert the
+      // photo once now; the JPEG becomes both the preview and the upload.
+      if (els.preview) els.preview.onerror = function () { convertSelectedPhoto(file); };
+    }
+
+    function showSelectedPhoto(file) {
       if (pendingObjectUrl) URL.revokeObjectURL(pendingObjectUrl);
       pendingFile = file;
       pendingObjectUrl = URL.createObjectURL(file);
-      if (els.preview) { els.preview.src = pendingObjectUrl; els.preview.hidden = false; }
+      if (els.preview) { els.preview.onerror = null; els.preview.src = pendingObjectUrl; els.preview.hidden = false; }
       if (els.photo) els.photo.dataset.hasPhoto = '1';
       if (els.previewCaption) els.previewCaption.hidden = false;
       if (els.changePhoto) els.changePhoto.hidden = false;
-      hideNotice();
       updateGenerateEnabled();
+    }
+
+    function convertSelectedPhoto(original) {
+      if (pendingFile !== original || !els.preview) return;
+      els.preview.onerror = null;
+      var controller = previewController = new AbortController();
+      // Try it on waits for the converted copy instead of decoding twice.
+      pendingFile = null;
+      els.preview.hidden = true;
+      updateGenerateEnabled();
+      setStage('Preparing your photo\u2026');
+      window.NirahhTryOnPhoto.prepare(original, session.limits, controller.signal, photoOptions()).then(function (prepared) {
+        if (controller.signal.aborted) return;
+        previewController = null;
+        clearStage();
+        showSelectedPhoto(prepared);
+      }, function (err) {
+        if (controller.signal.aborted || err.name === 'AbortError') return;
+        previewController = null;
+        clearStage();
+        handleError(err);
+      });
     }
 
     function onChangePhotoClick() { resetPhotoPanel(); }
@@ -956,7 +993,7 @@
 
       api.sessionActivity({ session_token: session.token, action: 'generate' }, controller.signal).catch(function () {});
 
-      window.NirahhTryOnPhoto.prepare(file, session.limits, controller.signal).then(function (prepared) {
+      window.NirahhTryOnPhoto.prepare(file, session.limits, controller.signal, photoOptions()).then(function (prepared) {
         if (controller.signal.aborted) throw new DOMException('Aborted', 'AbortError');
         file = prepared;
         showProgress(0, 100);
