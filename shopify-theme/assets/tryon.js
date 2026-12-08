@@ -162,6 +162,8 @@
     var pendingJobs = {};
     var currentJobId = null;
     var jobPollToken = 0;
+    // When the current job's server deadline passes (epoch ms).
+    var jobDeadlineAt = 0;
     // The status of the displayed result owns its original photo and variant.
     var readyJob = null;
     // Keep the terminal job so an explicit retry can reuse its original.
@@ -303,8 +305,16 @@
       return activeController;
     }
 
+    // Until a response carries the job's deadline_at, assume the longest a
+    // job may run, counted from now.
     function beginJobPollSequence() {
+      jobDeadlineAt = Date.now() + ((session.limits && session.limits.max_job_seconds) || 180) * 1000;
       return ++jobPollToken;
+    }
+
+    function trackJobDeadline(data) {
+      var at = Date.parse(data && data.deadline_at);
+      if (at) jobDeadlineAt = at;
     }
 
     // ---- panel rendering --------------------------------------------------
@@ -367,7 +377,7 @@
     function renderElapsed() {
       if (!els.elapsed) return;
       var seconds = Math.max(0, Math.round((Date.now() - elapsedFrom) / 1000));
-      els.elapsed.textContent = seconds + 's elapsed · previews usually take under a minute';
+      els.elapsed.textContent = seconds + 's elapsed · previews usually take about a minute';
     }
 
     function startElapsed() {
@@ -774,7 +784,29 @@
     }
     function markJobTerminal(key) { if (pendingJobs[key]) pendingJobs[key].terminal = true; }
 
+    var POLL_GRACE_MS = 30000;
+    var POLL_BACKOFF_MAX_MS = 8000;
+
+    // A failed status read says nothing about the job, which keeps running
+    // server-side. On a phone, one of the dozens of reads a preview needs
+    // can drop or meet a non-JSON proxy page, so read again with backoff
+    // until the job's deadline, plus a grace, has passed. A successful read
+    // resets the backoff to the server's poll_after_ms.
+    function retryJobPoll(token, err, lastDelayMs) {
+      if (!err.retryable || Date.now() >= jobDeadlineAt + POLL_GRACE_MS) return false;
+      var base = lastDelayMs || 1000;
+      scheduleJobPoll(token, Math.max(err.retryAfterMs || 0, base, Math.min(base * 2, POLL_BACKOFF_MAX_MS)));
+      return true;
+    }
+
+    // The job is no longer being followed, so stop showing it as working.
+    function stopJobPoll(err) {
+      setCreateStage(null);
+      handleError(err);
+    }
+
     function scheduleJobPoll(token, delayMs) {
+      var delay = delayMs || 3000;
       function waitUntilVisible(cb) {
         if (!document.hidden) { cb(); return; }
         document.addEventListener('visibilitychange', function handler() {
@@ -791,10 +823,10 @@
             handleJobStatus(data, token);
           }).catch(function (err) {
             if (err.name === 'AbortError' || token !== jobPollToken) return;
-            handleError(err);
+            if (!retryJobPoll(token, err, delay)) stopJobPoll(err);
           });
         });
-      }, delayMs || 3000);
+      }, delay);
     }
 
     // Single place that renders every JobState this dialog can see, whether
@@ -803,6 +835,7 @@
     // for a superseded sequence (the token check above and in every caller).
     function handleJobStatus(data, token) {
       if (token !== jobPollToken) return;
+      trackJobDeadline(data);
       currentJobId = data.job_id;
       retryJob = null;
       // Resume supplies jobs oldest first. Keep that order after local
@@ -938,6 +971,7 @@
       setCreateImage(previousJob ? null : pendingObjectUrl);
       setCreateStage('queued');
       var controller = newAbortController();
+      var pollAfterMs;
       api.createJob({
         session_token: session.token,
         photo_id: photoId,
@@ -947,6 +981,8 @@
       }, controller.signal).then(function (accepted) {
         if (token !== jobPollToken) return;
         currentJobId = accepted.job_id;
+        trackJobDeadline(accepted);
+        pollAfterMs = accepted.poll_after_ms;
         applyLimits(accepted.limits);
         var c2 = newAbortController();
         return api.jobStatus({ session_token: session.token, job_id: accepted.job_id }, c2.signal);
@@ -968,6 +1004,9 @@
           handleError(err);
           return;
         }
+        // An accepted job runs server-side whatever happened to the read
+        // that followed, so keep polling it rather than offer a new attempt.
+        if (currentJobId && retryJobPoll(token, err, pollAfterMs)) return;
         if (err.code === 'JOB_LIMIT_REACHED') {
           if (err.limits) applyLimits(err.limits);
           resetForNewAttempt();
@@ -1258,6 +1297,7 @@
           }
           if (found.job) {
             var token = beginJobPollSequence();
+            trackJobDeadline(found.job);
             currentJobId = found.job.job_id;
             // JobSummary carries only a JobState (queued/processing/checking/
             // ready), not the finer JobStatusData.stage text; show a generic
@@ -1268,7 +1308,10 @@
             var c2 = newAbortController();
             api.jobStatus({ session_token: session.token, job_id: found.job.job_id }, c2.signal)
               .then(function (data) { handleJobStatus(data, token); })
-              .catch(function (err) { if (err.name !== 'AbortError') handleError(err); });
+              .catch(function (err) {
+                if (err.name === 'AbortError' || token !== jobPollToken) return;
+                if (!retryJobPoll(token, err)) stopJobPoll(err);
+              });
             return;
           }
           updatePhotoModeView();

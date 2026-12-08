@@ -215,6 +215,10 @@ test('storefront browser regressions', async (t) => {
         return;
       }
       const result = await handler(body, calls.length);
+      // A failure that never reaches the backend: a dropped connection, or a
+      // non-JSON page from the app proxy.
+      if (result.abort) return route.abort(result.abort);
+      if (result.raw) return route.fulfill(result.raw);
       await route.fulfill({
         status: result.status || 200,
         contentType: 'application/json',
@@ -1056,6 +1060,148 @@ test('storefront browser regressions', async (t) => {
     assert.equal(await page.locator('#tryonResultImg').getAttribute('src'), 'http://nirahh.test/result.jpg');
     assert.equal(statusCalls, 2);
   });
+
+  // A preview takes 26-99 s, so a phone makes dozens of status reads for one
+  // job. One read can fail before it reaches the backend while the job runs
+  // on. A single failure used to end polling for good and leave the photo
+  // shimmering; reopening the dialog then found the finished preview.
+  const proxyErrorPage = { raw: { status: 502, contentType: 'text/html', body: '<html><body>Bad gateway</body></html>' } };
+  const droppedConnection = { abort: 'failed' };
+  const stoppedWork = { working: 'false', cancelHidden: true, stepsHidden: true, elapsed: '' };
+  const workState = page => page.evaluate(() => ({
+    working: document.getElementById('tryonCreate').dataset.working,
+    cancelHidden: document.getElementById('tryonCancelJob').hidden,
+    stepsHidden: document.getElementById('tryonSteps').hidden,
+    elapsed: document.getElementById('tryonElapsed').textContent
+  }));
+
+  // jobs/status answers with `replies` in order, repeating the last one. A
+  // string names a job state, a function is called with the page and the
+  // deadline the client should hold, and anything else goes to mockProxy.
+  async function pollFixture({ replies, resume = false, withDeadline = true }) {
+    const page = await newPage();
+    const ids = { job_id: 'j1', product_gid: 'gid://shopify/Product/1', variant_gid: 'gid://shopify/ProductVariant/1' };
+    // From job creation (or resume). Without deadline_at, the client counts
+    // the longest job time from submission.
+    let deadlineAt;
+    const deadline = () => deadlineAt || (deadlineAt = Date.now() + (withDeadline ? 120000 : baseLimits.max_job_seconds * 1000));
+    const deadlineField = () => {
+      const at = deadline();
+      return withDeadline ? { deadline_at: new Date(at).toISOString() } : {};
+    };
+    const job = (status, extra) => ({ data: { ...ids, status, ...deadlineField(), retry_allowed: false, limits: baseLimits, ...extra } });
+    const states = {
+      processing: () => job('processing', { stage: 'creating', poll_after_ms: 100 }),
+      ready: () => job('ready', { stage: 'complete', original: { url: 'http://nirahh.test/original.jpg' },
+        result: { result_url: 'http://nirahh.test/result.jpg', label: 'AI styling preview' } })
+    };
+    const reads = [];
+    await page.addInitScript(() => sessionStorage.setItem('nirahh_tryon_session_token', 'p'.repeat(43)));
+    await gotoFixture(page, `${tryonDialogFixture(true)}
+      <button data-tryon-open data-tryon-product-gid="${ids.product_gid}" data-tryon-variant-gid="${ids.variant_gid}">Try on</button>`);
+    const calls = await mockProxy(page, {
+      'session/resume': () => ({ data: { session_id: 's1', limits: baseLimits, consent_version: 'v1', feature_enabled: true,
+        photos: [{ photo_id: 'p1' }], jobs: resume ? [{ ...ids, status: 'processing', ...deadlineField() }] : [] } }),
+      'session/activity': () => ({ data: {} }),
+      'products/eligibility': () => ({ data: { items: [{ product_gid: ids.product_gid, variant_gid: ids.variant_gid, eligible: true }] } }),
+      'jobs': () => ({ data: { job_id: ids.job_id, status: 'queued', ...deadlineField(), poll_after_ms: 100, limits: baseLimits } }),
+      'jobs/status': () => {
+        const reply = replies[Math.min(reads.length, replies.length - 1)];
+        reads.push(Date.now());
+        if (typeof reply === 'function') return reply(page, deadline());
+        return typeof reply === 'string' ? states[reply]() : reply;
+      }
+    });
+    for (const script of ['dialog', 'tryon-api', 'tryon']) {
+      await page.addScriptTag({ path: path.join(root, 'shopify-theme/assets/' + script + '.js') });
+    }
+    // Every notice text shown, including one hidden again in the same task.
+    await page.evaluate(() => {
+      window.__notices = [];
+      new MutationObserver(records => records.forEach(r => r.addedNodes.forEach(n => window.__notices.push(n.textContent))))
+        .observe(document.getElementById('tryonNotice'), { childList: true });
+    });
+    await page.locator('[data-tryon-open]').click();
+    if (!resume) {
+      await page.locator('#tryonReuse').waitFor();
+      await page.locator('#tryonGenerate').click();
+    }
+    return { page, reads, calls };
+  }
+
+  for (const [failure, reply, backoffMs] of [
+    ['a non-JSON proxy page', proxyErrorPage, 200],
+    ['a dropped connection', droppedConnection, 200],
+    ['a retryable error asking for a longer wait', { status: 503, error: { code: 'SERVICE_UNAVAILABLE', message: 'Something went wrong. Please try again.', retryable: true, retry_after_ms: 600 } }, 600]
+  ]) {
+    await t.test(`polling continues to the preview through ${failure} mid-job`, async () => {
+      const { page, reads } = await pollFixture({ replies: ['processing', reply, 'processing', 'ready'] });
+      await page.locator('#tryonReady').waitFor({ timeout: 5000 });
+      assert.equal(await page.locator('#tryonResultImg').getAttribute('src'), 'http://nirahh.test/result.jpg');
+      assert.equal(await page.locator('#tryonCreate').isHidden(), true);
+      assert.equal(await page.locator('#tryonElapsed').textContent(), '');
+      assert.deepEqual(await page.evaluate(() => window.__notices), []);
+      assert.equal(reads.length, 4);
+      assert.ok(reads[2] - reads[1] >= backoffMs - 20, `read again after ${reads[2] - reads[1]} ms`);
+    });
+  }
+
+  await t.test('a failed first status read after the job is accepted keeps polling instead of offering a new attempt', async () => {
+    const { page, reads, calls } = await pollFixture({ replies: [proxyErrorPage, 'processing', 'ready'] });
+    await page.locator('#tryonReady').waitFor({ timeout: 5000 });
+    assert.deepEqual(await page.evaluate(() => window.__notices), []);
+    assert.equal(reads.length, 3);
+    assert.equal(calls.filter(c => c.op === 'jobs').length, 1);
+  });
+
+  await t.test('reopening the dialog keeps polling a running job through a dropped connection', async () => {
+    const { page, reads, calls } = await pollFixture({ resume: true, replies: [droppedConnection, 'processing', 'ready'] });
+    await page.locator('#tryonReady').waitFor({ timeout: 5000 });
+    assert.deepEqual(await page.evaluate(() => window.__notices), []);
+    assert.equal(reads.length, 3);
+    assert.equal(calls.some(c => c.op === 'jobs'), false);
+  });
+
+  await t.test('a status error that cannot be retried stops the wait, and an expired session still returns to sign-in', async () => {
+    const notFound = { status: 404, error: { code: 'NOT_FOUND', message: 'Not found.', retryable: false } };
+    const failed = await pollFixture({ replies: ['processing', notFound] });
+    await failed.page.locator('#tryonNotice').filter({ hasText: 'Not found.' }).waitFor({ timeout: 5000 });
+    assert.equal(await failed.page.locator('#tryonCreate').isVisible(), true);
+    assert.deepEqual(await workState(failed.page), stoppedWork);
+
+    const expired = { status: 401, error: { code: 'SESSION_EXPIRED', message: 'Your session has ended.', retryable: false } };
+    const signedOut = await pollFixture({ replies: ['processing', expired] });
+    await signedOut.page.locator('#tryonSignin').waitFor({ timeout: 5000 });
+    assert.equal(await signedOut.page.evaluate(() => sessionStorage.getItem('nirahh_tryon_session_token')), null);
+
+    // Neither reads again (the next poll would be due after 200 ms).
+    await failed.page.waitForTimeout(500);
+    assert.equal(failed.reads.length, 2);
+    assert.equal(signedOut.reads.length, 2);
+  });
+
+  // Moves the page's clock to this long after the deadline before the reply
+  // reaches it; timers keep running in real time.
+  const sinceDeadline = (ms, reply) => async (page, deadlineAt) => {
+    await page.clock.setFixedTime(deadlineAt + ms);
+    return reply;
+  };
+
+  for (const [deadline, withDeadline] of [['the job deadline', true], ['the longest job time when no deadline is given', false]]) {
+    await t.test(`status reads still failing 30 s after ${deadline} stop polling and the working state`, async () => {
+      const { page, reads } = await pollFixture({ withDeadline,
+        replies: ['processing', proxyErrorPage, sinceDeadline(29000, proxyErrorPage), sinceDeadline(31000, proxyErrorPage)] });
+      await page.locator('#tryonNotice').filter({ hasText: 'Something went wrong. Please try again.' }).waitFor({ timeout: 5000 });
+      assert.deepEqual(await workState(page), stoppedWork);
+      // Failures inside the grace were read again, each wait twice the last
+      // from the server's 100 ms; the first failure after it was not.
+      assert.equal(reads.length, 4);
+      assert.ok(reads[2] - reads[1] >= 180, `second read after ${reads[2] - reads[1]} ms`);
+      assert.ok(reads[3] - reads[2] >= 380, `third read after ${reads[3] - reads[2]} ms`);
+      await page.waitForTimeout(1100);
+      assert.equal(reads.length, 4, 'read again after stopping');
+    });
+  }
 
   await t.test('double-clicking Generate creates exactly one job', async () => {
     const page = await newPage();
